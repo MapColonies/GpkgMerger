@@ -16,6 +16,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Abstractions;
 using System.Linq;
+using System.Threading;
 
 namespace MergerLogicUnitTests.Utils
 {
@@ -95,7 +96,7 @@ namespace MergerLogicUnitTests.Utils
               resultWrittenTiles.AddRange
             );
 
-            testTaskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, null);
+            testTaskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, null, CancellationToken.None);
 
             targetDataMock.Verify(targetData => targetData.UpdateTiles(It.Is<IEnumerable<Tile>>(
               tiles => tiles.All(
@@ -179,7 +180,7 @@ namespace MergerLogicUnitTests.Utils
               resultWrittenTiles.AddRange
             );
 
-            testTaskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, null);
+            testTaskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, null, CancellationToken.None);
 
             targetDataMock.Verify(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>()), Times.Exactly(amountOfFlushes));
             targetDataMock.Verify(targetData => targetData.Wrapup(), Times.Once);
@@ -187,6 +188,130 @@ namespace MergerLogicUnitTests.Utils
             Assert.IsTrue(testSourceTiles.All(
                 tile => resultWrittenTiles.Any(sourceTile => sourceTile.Z == tile.Z && sourceTile.X == tile.X && sourceTile.Y == tile.Y)
             ));
+        }
+
+        // One source, a dense grid of tiles at zoom 1 (totalTiles columns x rows), merged in chunks of chunkSize.
+        private (MergeTask Task, Mock<IData> Target, Mock<IData> Source, Coord[] Coords) SetupRowTask(int totalTiles, int chunkSize, bool validate, int rows = 1)
+        {
+            this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<int>("GENERAL", "batchSize", "batchMaxSize")).Returns(chunkSize);
+            this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<bool>("GENERAL", "batchSize", "limitBatchSize")).Returns(true);
+            this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<long>("GENERAL", "batchMaxBytes")).Returns(1024 * 1024 * 80);
+            this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<bool>("GENERAL", "validate")).Returns(validate);
+            this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<int>("GENERAL", "parallel", "numOfThreads")).Returns(1);
+
+            byte[] tileBytes = File.ReadAllBytes("tile.jpeg");
+            Source testTarget = new Source("target", "target_type", new Extent(), GridOrigin.UPPER_LEFT, Grid.TwoXOne);
+            Source testSource = new Source("source", "source_type");
+            Coord[] coords = Enumerable.Range(0, totalTiles)
+                .SelectMany(x => Enumerable.Range(0, rows).Select(y => new Coord(1, x, y))).ToArray();
+            Mock<IData> targetDataMock = this._mockRepository.Create<IData>();
+            Mock<IData> sourceDataMock = this._mockRepository.Create<IData>();
+            foreach (Coord coord in coords)
+            {
+                sourceDataMock.Setup(sourceData => sourceData.GetCorrespondingTile(coord, It.IsAny<bool>())).Returns(new Tile(coord, tileBytes));
+            }
+
+            this._dataFactoryMock.Setup(dataFactory => dataFactory.CreateDataSource(
+                testSource.Type, testSource.Path, It.IsAny<int>(), testSource.Grid, testSource.Origin, testSource.Extent, It.IsAny<bool>()))
+                .Returns(sourceDataMock.Object);
+            this._dataFactoryMock.Setup(dataFactory => dataFactory.CreateDataSource(
+                testTarget.Type, testTarget.Path, It.IsAny<int>(), testTarget.Grid, testTarget.Origin, testTarget.Extent, It.IsAny<bool>()))
+                .Returns(targetDataMock.Object);
+
+            var testTask = new MergeTask("id", "type", "description",
+                new MergeMetadata(TileFormat.Jpeg, true, new[] { new TileBounds(1, 0, totalTiles - 1, 0, rows - 1) }, new[] { testTarget, testSource }),
+                Status.PENDING, null, "reason", 0, "jobId", true, new DateTime(), new DateTime());
+            return (testTask, targetDataMock, sourceDataMock, coords);
+        }
+
+        private TaskExecutor CreateTaskExecutor()
+        {
+            return new TaskExecutor(_dataFactoryMock.Object, _testTileMerger, _timeUtilsMock.Object,
+                _configurationManagerMock.Object, _taskExecutorLoggerMock.Object, _testActivitySource, _testFileSystem,
+                _metricsProviderMock.Object);
+        }
+
+        [TestMethod]
+        public void WhenCancelledBeforeTheTaskStarts_ShouldWriteNothing()
+        {
+            var (task, target, _, _) = this.SetupRowTask(totalTiles: 5, chunkSize: 2, validate: false);
+            var executor = this.CreateTaskExecutor();
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            target.Verify(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>()), Times.Never);
+            target.Verify(targetData => targetData.Wrapup(), Times.Never);
+        }
+
+        [TestMethod]
+        public void WhenCancelledWhileAChunkIsMerged_ShouldNotWriteThatChunk()
+        {
+            var (task, target, source, coords) = this.SetupRowTask(totalTiles: 5, chunkSize: 2, validate: false);
+            using var cts = new CancellationTokenSource();
+            // The abort arrives while the first chunk's last tile is merged: that chunk is still not written.
+            source.Setup(sourceData => sourceData.GetCorrespondingTile(coords[1], It.IsAny<bool>()))
+                .Callback(() => cts.Cancel())
+                .Returns(new Tile(coords[1], File.ReadAllBytes("tile.jpeg")));
+            var executor = this.CreateTaskExecutor();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            target.Verify(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>()), Times.Never);
+        }
+
+        [TestMethod]
+        public void WhenCancelledWhileAChunkIsWritten_ShouldFinishThatWriteAndStartNoOther()
+        {
+            var (task, target, _, _) = this.SetupRowTask(totalTiles: 5, chunkSize: 2, validate: false);
+            using var cts = new CancellationTokenSource();
+            // The abort arrives during the first chunk's upload: that upload completes, no later chunk is written.
+            target.Setup(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>())).Callback(() => cts.Cancel());
+            var executor = this.CreateTaskExecutor();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            target.Verify(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>()), Times.Once);
+            target.Verify(targetData => targetData.Wrapup(), Times.Never);
+        }
+
+        [TestMethod]
+        public void WhenCancelledDuringTheLastWrite_ShouldSkipValidationAndNotReject()
+        {
+            // One row: Validate checks no tile there and reports "invalid", so only the checkpoint before validation
+            // keeps an aborted task from being rejected back to Pending.
+            var (task, target, _, _) = this.SetupRowTask(totalTiles: 3, chunkSize: 10, validate: true);
+            using var cts = new CancellationTokenSource();
+            target.Setup(targetData => targetData.UpdateTiles(It.IsAny<IEnumerable<Tile>>())).Callback(() => cts.Cancel());
+            var executor = this.CreateTaskExecutor();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            target.Verify(targetData => targetData.TileExists(It.IsAny<Coord>()), Times.Never);
+            _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        }
+
+        [TestMethod]
+        public void WhenCancelledDuringValidation_ShouldStopAtTheNextTileAndNotReject()
+        {
+            // Two rows: Validate's loop excludes the last row and column, so a single row would check no tile at all.
+            var (task, target, _, _) = this.SetupRowTask(totalTiles: 5, chunkSize: 20, validate: true, rows: 2);
+            using var cts = new CancellationTokenSource();
+            int tilesChecked = 0;
+            target.Setup(targetData => targetData.TileExists(It.IsAny<Coord>()))
+                .Callback(() =>
+                {
+                    tilesChecked++;
+                    cts.Cancel();
+                })
+                .Returns(false);
+            var executor = this.CreateTaskExecutor();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            Assert.AreEqual(1, tilesChecked);
+            _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
         }
 
         private Tuple<MergeTask, Mock<IData>, Tile[]> SetupTestTask(int amountOfSources, bool isTargetNew)

@@ -17,12 +17,14 @@ namespace MergerService.Runners
         private readonly IJobUtils _jobUtils;
         private readonly ILogger _logger;
         private readonly MergerLogic.Utils.IConfigurationManager _configurationManager;
+        private readonly IJobStatusWatcher _jobStatusWatcher;
         private readonly int _maxTaskRetriesAttempts;
 
         public TaskRunner(ITaskExecutor taskExecutor, IJobUtils jobUtils, ILogger<TaskRunner> logger,
             ITaskUtils taskUtils, IHeartbeatClient heartbeatClient, IMetricsProvider metricsProvider,
-            MergerLogic.Utils.IConfigurationManager configurationManager)
+            MergerLogic.Utils.IConfigurationManager configurationManager, IJobStatusWatcher jobStatusWatcher)
         {
+            this._jobStatusWatcher = jobStatusWatcher;
             this._taskUtils = taskUtils;
             this._heartbeatClient = heartbeatClient;
             this._metricsProvider = metricsProvider;
@@ -110,12 +112,31 @@ namespace MergerService.Runners
 
             var totalTaskStopwatch = Stopwatch.StartNew();
             bool taskSucceed = false;
+            using var cancellation = new TaskCancellation();
 
             try
             {
                 this._heartbeatClient.Start(task.Id);
-                this._taskExecutor.ExecuteTask(task, this._taskUtils, managerCallbackUrl);
+                this._jobStatusWatcher.Start(task.JobId, cancellation);
+                this._taskExecutor.ExecuteTask(task, this._taskUtils, managerCallbackUrl, cancellation.Token);
                 taskSucceed = true;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                // The job was aborted, expired or deleted while the task ran; it stopped at a checkpoint.
+                this._logger.LogWarning($"[{methodName}] Task stopped before completion: jobId {task.JobId}, taskId {task.Id}, reason {cancellation.Reason}");
+                if (cancellation.Reason is AbortReason.JobAborted or AbortReason.JobExpired)
+                {
+                    try
+                    {
+                        this._taskUtils.UpdateAborted(task.JobId, task.Id);
+                    }
+                    catch (Exception innerError)
+                    {
+                        this._logger.LogError(innerError, $"[{methodName}] Error in MergerService while updating aborted status for task {task.Id}: {innerError.Message}");
+                    }
+                }
+                // JobNotFound: the job is gone, there is nothing to report to.
             }
             catch (Exception e)
             {
@@ -134,6 +155,7 @@ namespace MergerService.Runners
             {
                 totalTaskStopwatch.Stop();
                 this._metricsProvider.TaskExecutionTimeHistogram(totalTaskStopwatch.Elapsed.TotalSeconds, task.Type);
+                this._jobStatusWatcher.Stop();
                 this._heartbeatClient.Stop();
             }
 

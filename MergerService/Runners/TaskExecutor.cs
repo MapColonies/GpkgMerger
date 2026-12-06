@@ -67,7 +67,7 @@ namespace MergerService.Runners
             this._maxDegreeOfParallelism = numOfThreads > 0 ? numOfThreads : Environment.ProcessorCount;
         }
 
-        public void ExecuteTask(MergeTask task, ITaskUtils taskUtils, string? managerCallbackUrl)
+        public void ExecuteTask(MergeTask task, ITaskUtils taskUtils, string? managerCallbackUrl, CancellationToken cancellationToken)
         {
             string methodName = MethodBase.GetCurrentMethod().Name;
             this._logger.LogDebug($"[{methodName}] start {task.ToString()}");
@@ -158,10 +158,17 @@ namespace MergerService.Runners
                             }
 
                             int chunkSize = this._batchMaxSize;
-                            var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = this._maxDegreeOfParallelism };
+                            // Merging only reads, so the merge threads may stop in the middle of a chunk.
+                            var parallelOptions = new ParallelOptions
+                            {
+                                MaxDegreeOfParallelism = this._maxDegreeOfParallelism,
+                                CancellationToken = cancellationToken
+                            };
 
                             foreach (Coord[] chunk in coords.Chunk(chunkSize))
                             {
+                                // Checkpoint: don't start merging a new chunk of an aborted job.
+                                cancellationToken.ThrowIfCancellationRequested();
                                 var mergedTiles = new ConcurrentBag<Tile>();
 
                                 // Merge is the hot path and each coord is independent; the target is only read
@@ -192,6 +199,10 @@ namespace MergerService.Runners
 
                                 long progressAfterChunk = Interlocked.Add(ref overallTileProgressCount, chunk.Length);
 
+                                // Checkpoint (required): the only gate in front of writes to the target. The write
+                                // itself is never cut: a chunk is uploaded in parallel, and a request cut on our side
+                                // can still complete on S3 after the rollback.
+                                cancellationToken.ThrowIfCancellationRequested();
                                 if (!mergedTiles.IsEmpty)
                                 {
                                     this.UpdateTargetTiles(target, mergedTiles.ToList(), task, progressAfterChunk, totalTileCount, taskUtils);
@@ -215,6 +226,10 @@ namespace MergerService.Runners
                         string elapsedMessage = this._timeUtils.FormatElapsedTime("Merge runtime: ", ts);
                         this._logger.LogInformation($"[{methodName}] Merged the following bounds: {bounds}. {elapsedMessage}");
 
+                        // Checkpoint (required): validation may reject the task back to Pending, which must not
+                        // happen for an aborted job.
+                        cancellationToken.ThrowIfCancellationRequested();
+
                         // After merging, validate if requested
                         if (this._shouldValidate)
                         {
@@ -225,7 +240,7 @@ namespace MergerService.Runners
                             this._logger.LogInformation($"[{methodName}] Validating merged data sources");
                             using (this._activitySource.StartActivity("validating tiles"))
                             {
-                                bool valid = this.Validate(target, bounds);
+                                bool valid = this.Validate(target, bounds, cancellationToken);
 
                                 if (!valid)
                                 {
@@ -346,7 +361,7 @@ namespace MergerService.Runners
             }
         }
 
-        private bool Validate(IData target, TileBounds bounds)
+        private bool Validate(IData target, TileBounds bounds, CancellationToken cancellationToken)
         {
             string methodName = MethodBase.GetCurrentMethod().Name;
             int totalTileCount = (int)bounds.Size();
@@ -359,6 +374,8 @@ namespace MergerService.Runners
             {
                 for (int y = bounds.MinY; y < bounds.MaxY; y++)
                 {
+                    // Checkpoint: validation only reads, so it can stop at any tile.
+                    cancellationToken.ThrowIfCancellationRequested();
                     Coord coord = new Coord(bounds.Zoom, x, y);
                     if (target.TileExists(coord))
                     {

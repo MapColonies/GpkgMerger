@@ -11,6 +11,8 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace MergerLogicUnitTests.Utils
 {
@@ -30,6 +32,7 @@ namespace MergerLogicUnitTests.Utils
     private Mock<IHeartbeatClient> _heartbeatClientMock;
     private Mock<IMetricsProvider> _metricsProviderMock;
     private Mock<MergerLogic.Utils.IConfigurationManager> _configurationManagerMock;
+    private Mock<IJobStatusWatcher> _jobStatusWatcherMock;
 
     #endregion
 
@@ -45,6 +48,7 @@ namespace MergerLogicUnitTests.Utils
       this._heartbeatClientMock = this._mockRepository.Create<IHeartbeatClient>();
       this._metricsProviderMock = this._mockRepository.Create<IMetricsProvider>();
       this._configurationManagerMock = this._mockRepository.Create<MergerLogic.Utils.IConfigurationManager>();
+      this._jobStatusWatcherMock = this._mockRepository.Create<IJobStatusWatcher>();
 
       this._configurationManagerMock.Setup(configManager => configManager.GetConfiguration<int>("TASK", "maxAttempts")).Returns(1);
     }
@@ -56,7 +60,7 @@ namespace MergerLogicUnitTests.Utils
 
       var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
         _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
-        _configurationManagerMock.Object);
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
 
       var testFetchResult = testTaskRunner.FetchTask(new KeyValuePair<string, string>("testJobType", "testTaskType"));
       var testRunResult = testTaskRunner.RunTask(testFetchResult);
@@ -73,11 +77,11 @@ namespace MergerLogicUnitTests.Utils
         Status.PENDING, 0, "reason", 0, "testJobId", true, new DateTime(), new DateTime());
 
       this._taskUtilsMock.Setup(taskUtils => taskUtils.GetTask(It.IsAny<string>(), It.IsAny<string>())).Returns(testTask);
-      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>()));
+      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>(), It.IsAny<CancellationToken>()));
 
       var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
         _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
-        _configurationManagerMock.Object);
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
 
       var testResultTask = testTaskRunner.FetchTask(new KeyValuePair<string, string>("testJobType", "testTaskType"));
       testTaskRunner.RunTask(testResultTask);
@@ -95,11 +99,11 @@ namespace MergerLogicUnitTests.Utils
         Status.PENDING, 0, "reason", 0, "testJobId", true, new DateTime(), new DateTime());
 
       this._taskUtilsMock.Setup(taskUtils => taskUtils.GetTask(It.IsAny<string>(), It.IsAny<string>())).Returns(testTask);
-      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>())).Throws(new Exception(testFailureMessage));
+      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>(), It.IsAny<CancellationToken>())).Throws(new Exception(testFailureMessage));
 
       var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
         _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
-        _configurationManagerMock.Object);
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
 
 
       var testResultTask = testTaskRunner.FetchTask(new KeyValuePair<string, string>("testJobType", "testTaskType"));
@@ -122,13 +126,102 @@ namespace MergerLogicUnitTests.Utils
 
       var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
         _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
-        _configurationManagerMock.Object);
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
 
       var testResultTask = testTaskRunner.FetchTask(new KeyValuePair<string, string>("testJobType", "testTaskType"));
       testTaskRunner.RunTask(testResultTask);
 
       Assert.AreEqual(testTask, testResultTask);
       _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(testTask.JobId, testTask.Id, testTask.Attempts, It.IsAny<string>(), testTask.Resettable, It.IsAny<string?>()), Times.Once);
+    }
+
+    private static MergeTask CreateTestTask()
+    {
+      return new MergeTask("testTaskId", "type", "description",
+        new MergeMetadata(TileFormat.Jpeg, true, new TileBounds[0], new Source[0]),
+        Status.PENDING, 0, "reason", 0, "testJobId", true, new DateTime(), new DateTime());
+    }
+
+    // The watcher cancels the task's cancellation while the executor runs; the executor then stops at a checkpoint.
+    private void SetupAbortDuringExecution(MergeTask testTask, AbortReason reason)
+    {
+      TaskCancellation? captured = null;
+      this._jobStatusWatcherMock.Setup(watcher => watcher.Start(testTask.JobId, It.IsAny<TaskCancellation>()))
+        .Callback<string, TaskCancellation>((_, cancellation) => captured = cancellation);
+      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+        .Callback<MergeTask, ITaskUtils, string?, CancellationToken>((_, _, _, token) =>
+        {
+          captured!.Cancel(reason);
+          token.ThrowIfCancellationRequested();
+        });
+    }
+
+    [TestMethod]
+    public void WhenTaskRuns_ShouldWatchItsJobAndStopWatchingAtTheEnd()
+    {
+      var testTask = CreateTestTask();
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      testTaskRunner.RunTask(testTask);
+
+      _jobStatusWatcherMock.Verify(watcher => watcher.Start(testTask.JobId, It.IsAny<TaskCancellation>()), Times.Once);
+      _jobStatusWatcherMock.Verify(watcher => watcher.Stop(), Times.Once);
+    }
+
+    [TestMethod]
+    [DataRow(AbortReason.JobAborted)]
+    [DataRow(AbortReason.JobExpired)]
+    public void WhenJobIsAbortedDuringExecution_ShouldReportAbortedAndNotRejectOrComplete(AbortReason reason)
+    {
+      var testTask = CreateTestTask();
+      this.SetupAbortDuringExecution(testTask, reason);
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsFalse(result);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(testTask.JobId, testTask.Id), Times.Once);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateCompletion(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>()), Times.Never);
+      _jobStatusWatcherMock.Verify(watcher => watcher.Stop(), Times.Once);
+    }
+
+    [TestMethod]
+    public void WhenJobNoLongerExistsDuringExecution_ShouldStopWithoutReportingAnything()
+    {
+      var testTask = CreateTestTask();
+      this.SetupAbortDuringExecution(testTask, AbortReason.JobNotFound);
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsFalse(result);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateCompletion(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [TestMethod]
+    public void WhenOperationIsCancelledWithoutAnAbort_ShouldRejectAsBefore()
+    {
+      // A cancellation that did not come from the watcher (e.g. an HTTP timeout) is a normal failure.
+      var testTask = CreateTestTask();
+      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+        .Throws(new TaskCanceledException("timeout"));
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      testTaskRunner.RunTask(testTask);
+
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(testTask.JobId, testTask.Id, testTask.Attempts, "timeout", true, It.IsAny<string?>()), Times.Once);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
     }
   }
 }
