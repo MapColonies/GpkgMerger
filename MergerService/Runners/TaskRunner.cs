@@ -89,7 +89,26 @@ namespace MergerService.Runners
             }
 
             this._logger.LogInformation($"[{methodName}] Run Task: jobId {task.JobId}, taskId {task.Id}");
-            string? managerCallbackUrl = this._jobUtils.GetJob(task.JobId)?.Parameters.AdditionalParams?.JobTrackerServiceURL;
+            string? managerCallbackUrl;
+            try
+            {
+                managerCallbackUrl = this._jobUtils.GetJob(task.JobId)?.Parameters.AdditionalParams?.JobTrackerServiceURL;
+            }
+            catch (Exception e)
+            {
+                // Without the job, the task can't report to job-tracker; give it back so it's retried later.
+                this._logger.LogError(e, $"[{methodName}] Could not read job {task.JobId} for task {task.Id}: {e.Message}");
+                try
+                {
+                    this._taskUtils.UpdateReject(task.JobId, task.Id, task.Attempts, $"Could not read job {task.JobId}: {e.Message}", true, null);
+                }
+                catch (Exception innerError)
+                {
+                    this._logger.LogError(innerError, $"[{methodName}] Error in MergerService while rejecting task {task.Id} after its job could not be read: {innerError.Message}");
+                }
+
+                return false;
+            }
             string log = managerCallbackUrl == null ? "managerCallbackUrl not provided as job parameter" : $"managerCallback url: {managerCallbackUrl}";
             this._logger.LogDebug($"[{methodName}]{log}");
 
@@ -121,10 +140,11 @@ namespace MergerService.Runners
                 this._taskExecutor.ExecuteTask(task, this._taskUtils, managerCallbackUrl, cancellation.Token);
                 taskSucceed = true;
             }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            catch (Exception e) when (cancellation.IsCancellationRequested)
             {
-                // The job was aborted, expired or deleted while the task ran; it stopped at a checkpoint.
-                this._logger.LogWarning($"[{methodName}] Task stopped before completion: jobId {task.JobId}, taskId {task.Id}, reason {cancellation.Reason}");
+                // Any exception once the job was aborted counts as the abort: Parallel.ForEach throws AggregateException,
+                // not OperationCanceledException, when a merge also failed, and the task must not be rejected for retry.
+                this._logger.LogWarning($"[{methodName}] Task stopped before completion: jobId {task.JobId}, taskId {task.Id}, reason {cancellation.Reason}, {e.GetType().Name}: {e.Message}");
                 if (cancellation.Reason is AbortReason.JobAborted or AbortReason.JobExpired)
                 {
                     try
@@ -155,8 +175,23 @@ namespace MergerService.Runners
             {
                 totalTaskStopwatch.Stop();
                 this._metricsProvider.TaskExecutionTimeHistogram(totalTaskStopwatch.Elapsed.TotalSeconds, task.Type);
-                this._jobStatusWatcher.Stop();
-                this._heartbeatClient.Stop();
+                // An exception here would escape RunTask and end the worker loop.
+                try
+                {
+                    this._jobStatusWatcher.Stop();
+                }
+                catch (Exception e)
+                {
+                    this._logger.LogError(e, $"[{methodName}] Error in MergerService while stopping the job status watcher for task {task.Id}: {e.Message}");
+                }
+                try
+                {
+                    this._heartbeatClient.Stop();
+                }
+                catch (Exception e)
+                {
+                    this._logger.LogError(e, $"[{methodName}] Error in MergerService while stopping the heartbeat for task {task.Id}: {e.Message}");
+                }
             }
 
             if (!taskSucceed)

@@ -241,6 +241,8 @@ namespace MergerService.Runners
                             using (this._activitySource.StartActivity("validating tiles"))
                             {
                                 bool valid = this.Validate(target, bounds, cancellationToken);
+                                // An abort on the last validated tile passes the per-tile checkpoint; don't reject the task for retry.
+                                cancellationToken.ThrowIfCancellationRequested();
 
                                 if (!valid)
                                 {

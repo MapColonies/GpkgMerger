@@ -11,6 +11,8 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using Moq;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -222,6 +224,64 @@ namespace MergerLogicUnitTests.Utils
 
       _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(testTask.JobId, testTask.Id, testTask.Attempts, "timeout", true, It.IsAny<string?>()), Times.Once);
       _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
+    }
+
+    [TestMethod]
+    public void WhenJobIsAbortedAndAMergeErrorHappensTogether_ShouldReportAbortedAndNotReject()
+    {
+      // Parallel.ForEach throws AggregateException, not OperationCanceledException, when a body also failed.
+      var testTask = CreateTestTask();
+      TaskCancellation? captured = null;
+      this._jobStatusWatcherMock.Setup(watcher => watcher.Start(testTask.JobId, It.IsAny<TaskCancellation>()))
+        .Callback<string, TaskCancellation>((_, cancellation) => captured = cancellation);
+      this._taskExecutorMock.Setup(taskExecutor => taskExecutor.ExecuteTask(testTask, _taskUtilsMock.Object, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+        .Callback(() =>
+        {
+          captured!.Cancel(AbortReason.JobAborted);
+          throw new AggregateException(new OperationCanceledException(), new IOException("tile read failed"));
+        });
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsFalse(result);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(testTask.JobId, testTask.Id), Times.Once);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+    }
+
+    [TestMethod]
+    public void WhenTheJobCannotBeRead_ShouldRejectTheTaskForRetryWithoutThrowing()
+    {
+      var testTask = CreateTestTask();
+      this._jobUtilsMock.Setup(jobUtils => jobUtils.GetJob(testTask.JobId)).Throws(new HttpRequestException("job-manager unreachable"));
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsFalse(result);
+      _taskExecutorMock.Verify(taskExecutor => taskExecutor.ExecuteTask(It.IsAny<MergeTask>(), It.IsAny<ITaskUtils>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(testTask.JobId, testTask.Id, testTask.Attempts, It.IsAny<string>(), true, null), Times.Once);
+    }
+
+    [TestMethod]
+    public void WhenStoppingTheHeartbeatOrTheWatcherFails_ShouldStillCompleteTheTask()
+    {
+      var testTask = CreateTestTask();
+      this._heartbeatClientMock.Setup(heartbeat => heartbeat.Stop()).Throws(new Exception("heartbeat-manager unreachable"));
+      this._jobStatusWatcherMock.Setup(watcher => watcher.Stop()).Throws(new ObjectDisposedException("timer"));
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsTrue(result);
+      _heartbeatClientMock.Verify(heartbeat => heartbeat.Stop(), Times.Once);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateCompletion(testTask.JobId, testTask.Id, It.IsAny<string?>()), Times.Once);
     }
   }
 }

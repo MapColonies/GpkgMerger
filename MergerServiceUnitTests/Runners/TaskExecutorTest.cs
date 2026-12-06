@@ -314,6 +314,31 @@ namespace MergerLogicUnitTests.Utils
             _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
         }
 
+        [TestMethod]
+        public void WhenCancelledOnTheLastValidatedTile_ShouldNotReject()
+        {
+            // 5 columns x 2 rows: Validate checks 4 tiles (it skips the last row and column). The abort arrives on the
+            // last of them, after the per-tile checkpoint, and Validate still returns "invalid".
+            var (task, target, _, _) = this.SetupRowTask(totalTiles: 5, chunkSize: 20, validate: true, rows: 2);
+            using var cts = new CancellationTokenSource();
+            int tilesChecked = 0;
+            target.Setup(targetData => targetData.TileExists(It.IsAny<Coord>()))
+                .Callback(() =>
+                {
+                    if (++tilesChecked == 4)
+                    {
+                        cts.Cancel();
+                    }
+                })
+                .Returns(false);
+            var executor = this.CreateTaskExecutor();
+
+            Assert.ThrowsException<OperationCanceledException>(() => executor.ExecuteTask(task, _taskUtilsMock.Object, null, cts.Token));
+
+            Assert.AreEqual(4, tilesChecked);
+            _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+        }
+
         private Tuple<MergeTask, Mock<IData>, Tile[]> SetupTestTask(int amountOfSources, bool isTargetNew)
         {
             byte[] tileBytes = File.ReadAllBytes("tile.jpeg");
