@@ -21,6 +21,7 @@ data:
   {{- end }}
   TASK__pollingTime: {{ .Values.env.TASK.pollingTime | quote }}
   TASK__maxAttempts: {{ .Values.env.TASK.maxAttempts | quote }}
+  TASK__abortPollIntervalSec: {{ .Values.env.TASK.abortPollIntervalSec | default 10 | quote }}
   S3__url: {{ printf "%s%s" $s3HttpProtocol $s3.endpointUrl | quote }}
   S3__bucket: {{ $s3.tilesBucket | quote }}
   S3__request__timeoutSec: {{ $s3.request.timeoutSec | quote }}
