@@ -30,6 +30,7 @@ builder.Services.AddSingleton<IJobUtils, JobUtils>();
 builder.Services.AddSingleton<ITaskRunner, TaskRunner>();
 builder.Services.AddSingleton<ITaskExecutor, TaskExecutor>();
 builder.Services.AddSingleton<IHeartbeatClient, HeartbeatClient>();
+builder.Services.AddSingleton<IJobStatusWatcher, JobStatusWatcher>();
 
 var app = builder.Build();
 app.MapControllers();

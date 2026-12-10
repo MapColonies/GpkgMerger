@@ -114,6 +114,8 @@ env:
         taskType: 'tilesMerging'
     pollingTime: 1000
     maxAttempts: 3
+    # How often a running task checks its job's status; an Aborted or Expired job stops the task at its next checkpoint.
+    abortPollIntervalSec: 10
   heartbeat:
     intervalMs: 300
   HTTP:

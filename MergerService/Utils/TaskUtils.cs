@@ -120,6 +120,20 @@ namespace MergerService.Utils
             }
         }
 
+        public void UpdateAborted(string jobId, string taskId)
+        {
+            using (this._activitySource.StartActivity("update task aborted"))
+            {
+                using (var content = new StringContent(JsonConvert.SerializeObject(
+                           new { status = Status.ABORTED }, this._jsonSerializerSettings)))
+                {
+                    content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                    Update(jobId, taskId, content);
+                }
+            }
+            // No job-tracker notification: it ignores tasks of an aborted job.
+        }
+
         public void UpdateReject(string jobId, string taskId, int attempts, string reason, bool resettable, string? managerCallbackUrl)
         {
             using (var activity = this._activitySource.StartActivity("reject task"))
