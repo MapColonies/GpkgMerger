@@ -3,6 +3,7 @@ using MergerLogic.Clients;
 using MergerLogic.ImageProcessing;
 using MergerLogic.Monitoring.Metrics;
 using MergerService.Controllers;
+using MergerService.Models.Jobs;
 using MergerService.Models.Tasks;
 using MergerService.Runners;
 using MergerService.Utils;
@@ -265,6 +266,39 @@ namespace MergerLogicUnitTests.Utils
       Assert.IsFalse(result);
       _taskExecutorMock.Verify(taskExecutor => taskExecutor.ExecuteTask(It.IsAny<MergeTask>(), It.IsAny<ITaskUtils>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
       _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(testTask.JobId, testTask.Id, testTask.Attempts, It.IsAny<string>(), true, null), Times.Once);
+    }
+
+    private static MergeJob CreateTestJob(string jobId, Status status)
+    {
+      return new MergeJob(jobId, "resourceId", "1.0", "Ingestion_Update", "0.1", "description",
+        new JobMergeMetadata(null!, Array.Empty<string>(), "", "", null!),
+        DateTime.UtcNow, DateTime.UtcNow, status, 0, "", false, 0, "", "", "", "", 1, 0, 0, 0, 0, 1, 0, "", "",
+        Array.Empty<MergeTask>());
+    }
+
+    [TestMethod]
+    [DataRow(Status.ABORTED, 0)]
+    [DataRow(Status.EXPIRED, 0)]
+    [DataRow(Status.ABORTED, 1)] // at max attempts: still Aborted, not rejected
+    public void WhenJobIsAlreadyStoppedBeforeTheTaskStarts_ShouldReportAbortedWithoutRunning(Status jobStatus, int attempts)
+    {
+      var testTask = new MergeTask("testTaskId", "type", "description",
+        new MergeMetadata(TileFormat.Jpeg, true, new TileBounds[0], new Source[0]),
+        Status.PENDING, 0, "reason", attempts, "testJobId", true, new DateTime(), new DateTime());
+      this._jobUtilsMock.Setup(jobUtils => jobUtils.GetJob(testTask.JobId)).Returns(CreateTestJob(testTask.JobId, jobStatus));
+      var testTaskRunner = new TaskRunner(_taskExecutorMock.Object, _jobUtilsMock.Object, _loggerMock.Object,
+        _taskUtilsMock.Object, _heartbeatClientMock.Object, _metricsProviderMock.Object,
+        _configurationManagerMock.Object, _jobStatusWatcherMock.Object);
+
+      var result = testTaskRunner.RunTask(testTask);
+
+      Assert.IsFalse(result);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateAborted(testTask.JobId, testTask.Id), Times.Once);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateReject(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<string?>()), Times.Never);
+      _taskUtilsMock.Verify(taskUtils => taskUtils.UpdateCompletion(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string?>()), Times.Never);
+      _taskExecutorMock.Verify(taskExecutor => taskExecutor.ExecuteTask(It.IsAny<MergeTask>(), It.IsAny<ITaskUtils>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+      _heartbeatClientMock.Verify(heartbeat => heartbeat.Start(It.IsAny<string>()), Times.Never);
+      _jobStatusWatcherMock.Verify(watcher => watcher.Start(It.IsAny<string>(), It.IsAny<TaskCancellation>()), Times.Never);
     }
 
     [TestMethod]

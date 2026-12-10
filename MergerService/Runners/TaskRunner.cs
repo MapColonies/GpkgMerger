@@ -1,5 +1,6 @@
 using MergerLogic.Clients;
 using MergerLogic.Monitoring.Metrics;
+using MergerService.Models.Jobs;
 using MergerService.Models.Tasks;
 using MergerService.Utils;
 using System.Diagnostics;
@@ -89,10 +90,12 @@ namespace MergerService.Runners
             }
 
             this._logger.LogInformation($"[{methodName}] Run Task: jobId {task.JobId}, taskId {task.Id}");
+            MergeJob? job;
             string? managerCallbackUrl;
             try
             {
-                managerCallbackUrl = this._jobUtils.GetJob(task.JobId)?.Parameters.AdditionalParams?.JobTrackerServiceURL;
+                job = this._jobUtils.GetJob(task.JobId);
+                managerCallbackUrl = job?.Parameters.AdditionalParams?.JobTrackerServiceURL;
             }
             catch (Exception e)
             {
@@ -111,6 +114,13 @@ namespace MergerService.Runners
             }
             string log = managerCallbackUrl == null ? "managerCallbackUrl not provided as job parameter" : $"managerCallback url: {managerCallbackUrl}";
             this._logger.LogDebug($"[{methodName}]{log}");
+
+            if (job?.Status is Status.ABORTED or Status.EXPIRED)
+            {
+                this._logger.LogWarning($"[{methodName}] Job {task.JobId} is {job.Status}; not starting task {task.Id}");
+                this.ReportAborted(task, methodName);
+                return false;
+            }
 
             // check if needs to fail task that was released by task liberator and reached max attempts
             if (task.Attempts >= this._maxTaskRetriesAttempts)
@@ -147,14 +157,7 @@ namespace MergerService.Runners
                 this._logger.LogWarning($"[{methodName}] Task stopped before completion: jobId {task.JobId}, taskId {task.Id}, reason {cancellation.Reason}, {e.GetType().Name}: {e.Message}");
                 if (cancellation.Reason is AbortReason.JobAborted or AbortReason.JobExpired)
                 {
-                    try
-                    {
-                        this._taskUtils.UpdateAborted(task.JobId, task.Id);
-                    }
-                    catch (Exception innerError)
-                    {
-                        this._logger.LogError(innerError, $"[{methodName}] Error in MergerService while updating aborted status for task {task.Id}: {innerError.Message}");
-                    }
+                    this.ReportAborted(task, methodName);
                 }
                 // JobNotFound: the job is gone, there is nothing to report to.
             }
@@ -210,6 +213,18 @@ namespace MergerService.Runners
             }
 
             return true;
+        }
+
+        private void ReportAborted(MergeTask task, string methodName)
+        {
+            try
+            {
+                this._taskUtils.UpdateAborted(task.JobId, task.Id);
+            }
+            catch (Exception e)
+            {
+                this._logger.LogError(e, $"[{methodName}] Error in MergerService while updating aborted status for task {task.Id}: {e.Message}");
+            }
         }
     }
 }
