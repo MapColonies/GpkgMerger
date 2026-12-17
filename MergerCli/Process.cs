@@ -4,7 +4,6 @@ using MergerLogic.DataTypes;
 using MergerLogic.ImageProcessing;
 using MergerLogic.Utils;
 using Microsoft.Extensions.Logging;
-using System.Collections.Concurrent;
 using System.Reflection;
 using static MergerLogic.ImageProcessing.TileFormatStrategy;
 
@@ -55,7 +54,7 @@ namespace MergerCli
 
             this._logger.LogInformation($"[{MethodBase.GetCurrentMethod()?.Name}] Total amount of tiles to merge: {totalTileCount - tileProgressCount}");
             
-            ParallelRun(baseData, newData, batchStatusManager,
+            Run(baseData, newData, batchStatusManager,
                 tileProgressCount, totalTileCount, resumeBatchIdentifier, resumeMode, pollForBatch);
             
             batchStatusManager.CompleteLayer(newData.Path);
@@ -99,10 +98,8 @@ namespace MergerCli
             }
         }
         
-        private void ProcessBatch(IData baseData, List<Tile> newTiles, ref long tileProgressCount, long totalTileCount,ref bool pollForBatch)
+        private void ProcessBatch(IData baseData, List<Tile> newTiles, ref long tileProgressCount, long totalTileCount, ref bool pollForBatch, int numOfThreads)
         {
-            ConcurrentBag<Tile> tiles = new ConcurrentBag<Tile>();
-            
             if (newTiles.Count == 0)
             {
                 pollForBatch = false;
@@ -111,8 +108,10 @@ namespace MergerCli
 
             bool uploadOnly = baseData.IsNew || this._configManager.GetConfiguration<bool>("GENERAL", "uploadOnly");
             bool shouldUpscale = !uploadOnly;
+            var mergedTiles = new Tile?[newTiles.Count];
 
-            for (int i = 0; i < newTiles.Count; i++)
+            // Tiles of one batch only read the target, which is written after the whole batch, so they merge in parallel.
+            Parallel.For(0, newTiles.Count, new ParallelOptions { MaxDegreeOfParallelism = numOfThreads }, i =>
             {
                 var newTile = newTiles[i];
                 var targetCoords = newTile.GetCoord();
@@ -122,34 +121,30 @@ namespace MergerCli
                     () => newTile
                 };
 
-                Tile? tile = this._tileMerger.MergeTiles(correspondingTileBuilders, targetCoords, this._tileFormatStrategy, uploadOnly);
+                mergedTiles[i] = this._tileMerger.MergeTiles(correspondingTileBuilders, targetCoords, this._tileFormatStrategy, uploadOnly);
+            });
 
-                if (tile != null)
-                {
-                    tiles.Add(tile);
-                }
-            }
-
+            List<Tile> tiles = mergedTiles.OfType<Tile>().ToList();
             baseData.UpdateTiles(tiles);
 
-            Interlocked.Add(ref tileProgressCount, tiles.Count);
+            tileProgressCount += tiles.Count;
             this._logger.LogInformation($"[{MethodBase.GetCurrentMethod()?.Name}] Tile Count: {tileProgressCount} / {totalTileCount}");
         }
 
-        private void ParallelRun(IData baseData, IData newData,
-            BatchStatusManager batchStatusManager, long tileProgressCount, long totalTileCount, string? resumeBatchIdentifier, bool resumeMode,bool pollForBatch)
+        // Batches run one after another: a batch can upscale from lower-zoom tiles that earlier batches wrote to the target.
+        private void Run(IData baseData, IData newData,
+            BatchStatusManager batchStatusManager, long tileProgressCount, long totalTileCount, string? resumeBatchIdentifier, bool resumeMode, bool pollForBatch)
         {
             var numOfThreads = this._configManager.GetConfiguration<int>("GENERAL", "parallel", "numOfThreads");
-            Parallel.For(0, numOfThreads, new ParallelOptions { MaxDegreeOfParallelism = -1 }, _ =>
+            // ParallelOptions rejects 0; non-positive means one thread per core, as in MergerService.
+            numOfThreads = numOfThreads > 0 ? numOfThreads : Environment.ProcessorCount;
+            while (tileProgressCount != totalTileCount && pollForBatch)
             {
-                while (tileProgressCount != totalTileCount && pollForBatch)
-                {
-                    var batchResult = ManageBatchIdentifier(batchStatusManager, newData, resumeBatchIdentifier, totalTileCount, ref resumeMode);
-                    ProcessBatch(baseData, batchResult.newTiles, ref tileProgressCount,
-                        totalTileCount, ref pollForBatch);
-                    batchStatusManager.CompleteBatch(newData.Path, batchResult.currentBatchIdentifier, tileProgressCount);
-                }
-            });
+                var batchResult = ManageBatchIdentifier(batchStatusManager, newData, resumeBatchIdentifier, totalTileCount, ref resumeMode);
+                ProcessBatch(baseData, batchResult.newTiles, ref tileProgressCount,
+                    totalTileCount, ref pollForBatch, numOfThreads);
+                batchStatusManager.CompleteBatch(newData.Path, batchResult.currentBatchIdentifier, tileProgressCount);
+            }
         }
         
         public void Validate(IData baseData, IData newData, string? incompleteBatchIdentifier)
