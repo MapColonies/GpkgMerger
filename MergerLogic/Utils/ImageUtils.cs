@@ -7,22 +7,7 @@ namespace MergerLogic.Utils
         private static readonly int allowedPixelSize = 256;
         public static bool IsTransparent(MagickImage image)
         {
-            if (!image.HasAlpha)
-            {
-                return false;
-            }
-
-            using var pixels = image.GetPixels();
-
-            foreach (var pixel in pixels)
-            {
-                if (pixel.ToColor()?.A != 255)
-                {
-                    return true;
-                }
-            }
-
-            return false;
+            return image.HasAlpha && !image.IsOpaque;
         }
 
         public static bool IsFullyTransparent(MagickImage image)
@@ -32,9 +17,9 @@ namespace MergerLogic.Utils
                 return false;
             }
 
-            using var pixels = image.GetPixels();
-            // Check pixels to see if all are fully transparent
-            return pixels.Select(pixel => pixel.ToColor()).All(color => color?.A == 0);
+            using var pixels = image.GetPixelsUnsafe();
+            byte[] alpha = pixels.ToByteArray("A")!;
+            return Array.TrueForAll(alpha, a => a == 0);
         }
 
         public static void ValidateTileSize(int width, int height)
