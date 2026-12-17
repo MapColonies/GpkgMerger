@@ -1,4 +1,5 @@
-﻿using MergerLogic.Batching;
+﻿using ImageMagick;
+using MergerLogic.Batching;
 using MergerLogic.DataTypes;
 using MergerLogic.ImageProcessing;
 using MergerLogic.Monitoring.Metrics;
@@ -337,6 +338,32 @@ namespace MergerLogicUnitTests.ImageProcessing
             Assert.IsNotNull(result);
             Assert.AreEqual(expectedForamt, result.Format);
             CollectionAssert.AreEqual(expectedTileBytes, result.GetImageBytes());
+        }
+
+        [TestMethod]
+        [TestCategory("MergeTiles")]
+        public void MergeTiles_FixedJpegWithTransparencyMatchesConvertingThePngResult()
+        {
+            var coord = new Coord(15, 0, 0);
+            var tileBuilders = new List<CorrespondingTileBuilder>
+            {
+                () => new Tile(coord, TransparentPngWithSquare(MagickColors.Red, 0)),
+                () => new Tile(coord, TransparentPngWithSquare(MagickColors.Blue, 100)),
+            };
+
+            var jpeg = this._testTileMerger.MergeTiles(tileBuilders, coord, new TileFormatStrategy(TileFormat.Jpeg), false);
+            var png = this._testTileMerger.MergeTiles(tileBuilders, coord, new TileFormatStrategy(TileFormat.Png), false);
+            png!.ConvertToFormat(TileFormat.Jpeg);
+
+            Assert.AreEqual(TileFormat.Jpeg, jpeg!.Format);
+            CollectionAssert.AreEqual(png.GetImageBytes(), jpeg.GetImageBytes());
+        }
+
+        private static byte[] TransparentPngWithSquare(MagickColor color, int offset)
+        {
+            using var image = new MagickImage(MagickColors.Transparent, 256, 256) { Format = MagickFormat.Png };
+            new Drawables().FillColor(color).Rectangle(offset, offset, offset + 99, offset + 99).Draw(image);
+            return image.ToByteArray();
         }
 
         #endregion

@@ -88,6 +88,11 @@ namespace MergerLogic.ImageProcessing
             Tile tile;
             using (image)
             {
+                // A PNG here would only be decoded again to make the fixed-format JPEG.
+                if (strategy.ApplyStrategy(TileFormat.Png) == TileFormat.Jpeg)
+                {
+                    image.Format = MagickFormat.Jpeg;
+                }
                 tile = new Tile(targetCoords, image);
             }
             tile.ConvertToFormat(strategy.ApplyStrategy(tile.Format));
