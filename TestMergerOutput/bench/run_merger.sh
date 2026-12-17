@@ -10,7 +10,7 @@ SDK_IMAGE=mcr.microsoft.com/dotnet/sdk@sha256:c8fdd06e430de9f4ddd066b475ea350d77
 run_once() {
   local cli_dir=$1 base=$2 bbox=$3 source=$4 out_dir=$5 threads=$6
   cp "$base" "$out_dir/target.gpkg"
-  "$ENGINE" run --rm --network none \
+  "$ENGINE" run --rm --network none --memory=6g --memory-swap=6g \
     -v "$cli_dir":/app:ro,Z -v "$(dirname "$source")":/in:ro,Z -v "$out_dir":/out:Z -w /out \
     -e GENERAL__parallel__numOfThreads="$threads" "$SDK_IMAGE" \
     dotnet /app/MergerCli.dll MergerCli 1000 gpkg /out/target.gpkg "$bbox" gpkg "/in/$(basename "$source")" >/dev/null

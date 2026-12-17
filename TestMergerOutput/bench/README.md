@@ -11,7 +11,7 @@ how much speed-up is possible before you start optimizing.
 ## Requirements
 
 - `podman --version` or `docker --version`. The merge runs in a pinned .NET SDK image with no network. The first run
-  pulls that image, so it needs network once.
+  pulls that image, so it needs network once. Each merge container is capped at 6 GB of memory.
 - `dotnet --list-sdks` showing the SDK the projects target, to publish the CLI, or publish inside the image (step 1).
 - `python3 -c 'import PIL'` (Pillow, listed in `../requirements.txt`).
 - `bc --version`.
