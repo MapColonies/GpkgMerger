@@ -22,18 +22,20 @@ namespace MergerCliUnitTests
         private FakeLayer _base = null!;
         private Mock<ITileMerger> _tileMergerMock = null!;
         private Func<Coord, Tile?> _merge = null!;
+        private bool _readsTarget;
 
         [TestInitialize]
         public void BeforeEach()
         {
             this._base = new FakeLayer("base");
             this._merge = coord => new Tile(coord, _png);
+            this._readsTarget = true;
             this._tileMergerMock = new Mock<ITileMerger>(MockBehavior.Strict);
             this._tileMergerMock
                 .Setup(m => m.MergeTiles(It.IsAny<List<CorrespondingTileBuilder>>(), It.IsAny<Coord>(), It.IsAny<TileFormatStrategy>(), It.IsAny<bool>()))
                 .Returns((List<CorrespondingTileBuilder> builders, Coord coord, TileFormatStrategy _, bool _) =>
                 {
-                    builders[0]();
+                    if (this._readsTarget) builders[0]();
                     return this._merge(coord);
                 });
         }
@@ -119,6 +121,55 @@ namespace MergerCliUnitTests
             CollectionAssert.Contains(status.GetBatches("source")!.Keys.ToList(), "1");
         }
 
+        [TestMethod]
+        public void Start_TilesThatDoNotReadTheTargetMergeWhileThePreviousBatchIsWritten()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._readsTarget = false;
+            using var release = new ManualResetEventSlim();
+            bool overlapped = false;
+            this._base.BeforeWrite = () =>
+            {
+                if (this._base.Written.Count == 0) overlapped = release.Wait(TimeSpan.FromSeconds(10));
+            };
+            this._merge = coord =>
+            {
+                if (coord.Z == 1) release.Set();
+                return new Tile(coord, _png);
+            };
+
+            Start(source, numOfThreads: 2);
+
+            Assert.IsTrue(overlapped, "the next batch did not merge while the first batch was written");
+            CollectionAssert.AreEqual(new[] { 0, 0, 1, 1 }, this._base.Written.Select(t => t.Z).ToArray());
+        }
+
+        [TestMethod]
+        public void Start_FailedWriteStopsLaterBatchesAndLeavesItsBatchIncomplete()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._base.BeforeWrite = () => throw new IOException("disk full");
+            var status = new BatchStatusManager(Array.Empty<string>(), TileFormat.Jpeg);
+
+            Assert.ThrowsException<AggregateException>(() => Start(source, numOfThreads: 2, status));
+
+            Assert.AreEqual(0, this._base.Written.Count);
+            CollectionAssert.Contains(status.GetBatches("source")!.Keys.ToList(), "2");
+        }
+
+        [TestMethod]
+        public void Start_FailedMergeReturnsOnlyAfterThePreviousBatchWriteFinished()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._readsTarget = false;
+            this._base.BeforeWrite = () => Thread.Sleep(300);
+            this._merge = coord => coord.Z == 1 ? throw new InvalidOperationException("broken tile") : new Tile(coord, _png);
+
+            Assert.ThrowsException<AggregateException>(() => Start(source, numOfThreads: 2));
+
+            Assert.AreEqual(2, this._base.Written.Count);
+        }
+
         private void Start(FakeLayer source, int numOfThreads, BatchStatusManager? status = null)
         {
             var config = new Mock<IConfigurationManager>();
@@ -153,6 +204,7 @@ namespace MergerCliUnitTests
 
             public List<LogEntry> Log { get; } = new List<LogEntry>();
             public List<Tile> Written { get; } = new List<Tile>();
+            public Action? BeforeWrite { get; set; }
             public DataType Type => DataType.GPKG;
             public string Path { get; }
             public bool IsNew { get; set; }
@@ -175,6 +227,7 @@ namespace MergerCliUnitTests
 
             public void UpdateTiles(IEnumerable<Tile> tiles)
             {
+                this.BeforeWrite?.Invoke();
                 lock (this._lock)
                 {
                     this.Written.AddRange(tiles);
