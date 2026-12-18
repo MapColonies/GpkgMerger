@@ -142,13 +142,12 @@ namespace MergerCli
                 (List<Tile> newTiles, string currentBatchIdentifier) batch = tileProgressCount != totalTileCount ? readBatch() : (new List<Tile>(), "");
                 while (batch.newTiles.Count != 0)
                 {
+                    // Resume picks its next batch from the batches marked complete, so it must wait for this batch's write.
+                    reading = resumeMode ? null : Task.Run(readBatch);
+
                     List<Tile> tiles = this.MergeBatch(baseData, batch.newTiles, writing, numOfThreads);
                     tileProgressCount += tiles.Count;
                     long batchProgress = tileProgressCount;
-                    bool more = tileProgressCount != totalTileCount;
-
-                    // Resume picks its next batch from the batches marked complete, so it must wait for this write.
-                    reading = more && !resumeMode ? Task.Run(readBatch) : null;
 
                     writing.Wait();
                     string batchIdentifier = batch.currentBatchIdentifier;
@@ -159,16 +158,18 @@ namespace MergerCli
                         batchStatusManager.CompleteBatch(newData.Path, batchIdentifier, batchProgress);
                     });
 
-                    if (!more)
+                    var next = reading?.Result;
+                    reading = null;
+                    if (tileProgressCount == totalTileCount)
                     {
                         break;
                     }
-                    if (reading is null)
+                    if (next is null)
                     {
                         writing.Wait();
+                        next = readBatch();
                     }
-                    batch = reading?.Result ?? readBatch();
-                    reading = null;
+                    batch = next.Value;
                 }
                 writing.Wait();
             }
