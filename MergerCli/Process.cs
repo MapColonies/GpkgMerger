@@ -34,7 +34,6 @@ namespace MergerCli
             batchStatusManager.InitializeLayer(newData.Path);
             long tileProgressCount = 0;
             bool resumeMode = false;
-            bool pollForBatch = true;
             string? resumeBatchIdentifier = batchStatusManager.GetLayerBatchIdentifier(newData.Path);
             if (resumeBatchIdentifier != null)
             {
@@ -55,7 +54,7 @@ namespace MergerCli
             this._logger.LogInformation($"[{MethodBase.GetCurrentMethod()?.Name}] Total amount of tiles to merge: {totalTileCount - tileProgressCount}");
             
             Run(baseData, newData, batchStatusManager,
-                tileProgressCount, totalTileCount, resumeBatchIdentifier, resumeMode, pollForBatch);
+                tileProgressCount, totalTileCount, resumeBatchIdentifier, resumeMode);
             
             batchStatusManager.CompleteLayer(newData.Path);
             newData.Reset();
@@ -98,14 +97,8 @@ namespace MergerCli
             }
         }
         
-        private void ProcessBatch(IData baseData, List<Tile> newTiles, ref long tileProgressCount, long totalTileCount, ref bool pollForBatch, int numOfThreads)
+        private List<Tile> MergeBatch(IData baseData, List<Tile> newTiles, Task previousWrite, int numOfThreads)
         {
-            if (newTiles.Count == 0)
-            {
-                pollForBatch = false;
-                return;
-            }
-
             bool uploadOnly = baseData.IsNew || this._configManager.GetConfiguration<bool>("GENERAL", "uploadOnly");
             bool shouldUpscale = !uploadOnly;
             var mergedTiles = new Tile?[newTiles.Count];
@@ -117,33 +110,73 @@ namespace MergerCli
                 var targetCoords = newTile.GetCoord();
                 List<CorrespondingTileBuilder> correspondingTileBuilders = new List<CorrespondingTileBuilder>()
                 {
-                    () => baseData.GetCorrespondingTile(targetCoords, shouldUpscale),
+                    // Only tiles with transparency read the target, and they must see the previous batch written.
+                    () =>
+                    {
+                        previousWrite.Wait();
+                        return baseData.GetCorrespondingTile(targetCoords, shouldUpscale);
+                    },
                     () => newTile
                 };
 
                 mergedTiles[i] = this._tileMerger.MergeTiles(correspondingTileBuilders, targetCoords, this._tileFormatStrategy, uploadOnly);
             });
 
-            List<Tile> tiles = mergedTiles.OfType<Tile>().ToList();
-            baseData.UpdateTiles(tiles);
-
-            tileProgressCount += tiles.Count;
-            this._logger.LogInformation($"[{MethodBase.GetCurrentMethod()?.Name}] Tile Count: {tileProgressCount} / {totalTileCount}");
+            return mergedTiles.OfType<Tile>().ToList();
         }
 
-        // Batches run one after another: a batch can upscale from lower-zoom tiles that earlier batches wrote to the target.
+        // Batches merge in order: a batch can upscale from lower-zoom tiles that earlier batches wrote to the target.
         private void Run(IData baseData, IData newData,
-            BatchStatusManager batchStatusManager, long tileProgressCount, long totalTileCount, string? resumeBatchIdentifier, bool resumeMode, bool pollForBatch)
+            BatchStatusManager batchStatusManager, long tileProgressCount, long totalTileCount, string? resumeBatchIdentifier, bool resumeMode)
         {
             var numOfThreads = this._configManager.GetConfiguration<int>("GENERAL", "parallel", "numOfThreads");
             // ParallelOptions rejects 0; non-positive means one thread per core, as in MergerService.
             numOfThreads = numOfThreads > 0 ? numOfThreads : Environment.ProcessorCount;
-            while (tileProgressCount != totalTileCount && pollForBatch)
+            Task writing = Task.CompletedTask;
+            Task<(List<Tile> newTiles, string currentBatchIdentifier)>? reading = null;
+            Func<(List<Tile> newTiles, string currentBatchIdentifier)> readBatch = () =>
+                ManageBatchIdentifier(batchStatusManager, newData, resumeBatchIdentifier, totalTileCount, ref resumeMode);
+
+            try
             {
-                var batchResult = ManageBatchIdentifier(batchStatusManager, newData, resumeBatchIdentifier, totalTileCount, ref resumeMode);
-                ProcessBatch(baseData, batchResult.newTiles, ref tileProgressCount,
-                    totalTileCount, ref pollForBatch, numOfThreads);
-                batchStatusManager.CompleteBatch(newData.Path, batchResult.currentBatchIdentifier, tileProgressCount);
+                (List<Tile> newTiles, string currentBatchIdentifier) batch = tileProgressCount != totalTileCount ? readBatch() : (new List<Tile>(), "");
+                while (batch.newTiles.Count != 0)
+                {
+                    // Resume picks its next batch from the batches marked complete, so it must wait for this batch's write.
+                    reading = resumeMode ? null : Task.Run(readBatch);
+
+                    List<Tile> tiles = this.MergeBatch(baseData, batch.newTiles, writing, numOfThreads);
+                    tileProgressCount += tiles.Count;
+                    long batchProgress = tileProgressCount;
+
+                    writing.Wait();
+                    string batchIdentifier = batch.currentBatchIdentifier;
+                    writing = Task.Run(() =>
+                    {
+                        baseData.UpdateTiles(tiles);
+                        this._logger.LogInformation($"[{nameof(Run)}] Tile Count: {batchProgress} / {totalTileCount}");
+                        batchStatusManager.CompleteBatch(newData.Path, batchIdentifier, batchProgress);
+                    });
+
+                    var next = reading?.Result;
+                    reading = null;
+                    if (tileProgressCount == totalTileCount)
+                    {
+                        break;
+                    }
+                    if (next is null)
+                    {
+                        writing.Wait();
+                        next = readBatch();
+                    }
+                    batch = next.Value;
+                }
+                writing.Wait();
+            }
+            finally
+            {
+                // On failure the caller saves the status and disposes the layers, so nothing may still be using them.
+                Task.WhenAll(writing, reading ?? Task.CompletedTask).ContinueWith(_ => { }).Wait();
             }
         }
         

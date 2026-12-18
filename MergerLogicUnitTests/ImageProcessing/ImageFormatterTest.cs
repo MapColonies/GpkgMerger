@@ -1,7 +1,9 @@
-﻿using MergerLogic.ImageProcessing;
+﻿using ImageMagick;
+using MergerLogic.ImageProcessing;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 
 namespace MergerLogicUnitTests.ImageProcessing
 {
@@ -138,6 +140,92 @@ namespace MergerLogicUnitTests.ImageProcessing
                 Assert.IsNotNull(resultFormat);
                 Assert.AreEqual(expectedResultFormat, resultFormat);
             }
+        }
+
+        #endregion
+
+        #region TryGetSize
+
+        public static IEnumerable<object[]> GetTryGetSizeTestParameters()
+        {
+            foreach (string path in Directory.GetFiles(".", "*.png").Concat(Directory.GetFiles(".", "*.jpeg")))
+            {
+                yield return new object[] { path };
+            }
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        [DynamicData(nameof(GetTryGetSizeTestParameters), DynamicDataSourceType.Method)]
+        public void TryGetSizeMatchesImageMagick(string path)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            var info = new MagickImageInfo(bytes);
+
+            bool found = ImageFormatter.TryGetSize(bytes, ImageFormatter.GetTileFormat(bytes)!.Value, out int width, out int height);
+
+            Assert.IsTrue(found);
+            Assert.AreEqual(info.Width, width);
+            Assert.AreEqual(info.Height, height);
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        [DataRow(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }, TileFormat.Png)]
+        [DataRow(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, TileFormat.Jpeg)]
+        public void TryGetSizeRejectsTruncatedHeaders(byte[] bytes, TileFormat format)
+        {
+            Assert.IsFalse(ImageFormatter.TryGetSize(bytes, format, out _, out _));
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        public void TryGetSizeRejectsAPngWhoseFirstChunkIsNotIhdr()
+        {
+            byte[] bytes = File.ReadAllBytes("1.png");
+            bytes[12] = (byte)'X';
+
+            Assert.IsFalse(ImageFormatter.TryGetSize(bytes, TileFormat.Png, out _, out _));
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        [DataRow(0, 256)]
+        [DataRow(256, 0)]
+        public void TryGetSizeRejectsAZeroJpegDimension(int width, int height)
+        {
+            byte[] bytes = { 0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, (byte)(height >> 8), (byte)height, (byte)(width >> 8), (byte)width, 0x03, 0, 0, 0, 0 };
+
+            Assert.IsFalse(ImageFormatter.TryGetSize(bytes, TileFormat.Jpeg, out _, out _));
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        public void TryGetSizeSkipsJpegFillBytesAndSegmentsBeforeTheFrame()
+        {
+            byte[] bytes =
+            {
+                0xFF, 0xD8,
+                0xFF, 0xE0, 0x00, 0x04, 0xAA, 0xBB,
+                0xFF, 0xFF,
+                0xFF, 0xC2, 0x00, 0x11, 0x08, 0x01, 0x00, 0x00, 0x80, 0x03, 0, 0, 0, 0,
+            };
+
+            Assert.IsTrue(ImageFormatter.TryGetSize(bytes, TileFormat.Jpeg, out int width, out int height));
+            Assert.AreEqual(128, width);
+            Assert.AreEqual(256, height);
+        }
+
+        [TestMethod]
+        [TestCategory("TryGetSize")]
+        public void TryGetSizeReadsAProgressiveJpegLikeImageMagick()
+        {
+            using var image = new MagickImage(MagickColors.Red, 256, 128) { Format = MagickFormat.Jpeg, Interlace = Interlace.Plane };
+            byte[] bytes = image.ToByteArray();
+
+            Assert.IsTrue(ImageFormatter.TryGetSize(bytes, TileFormat.Jpeg, out int width, out int height));
+            Assert.AreEqual(256, width);
+            Assert.AreEqual(128, height);
         }
 
         #endregion

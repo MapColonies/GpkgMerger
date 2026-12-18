@@ -57,31 +57,32 @@ namespace MergerLogic.ImageProcessing
                     this._logger.LogDebug($"[{MethodBase.GetCurrentMethod()?.Name}] 1 image found");
                     break;
                 default:
-                    using (var imageCollection = new MagickImageCollection())
+                    // Same pixels as MagickImageCollection.Flatten, without its extra transparent canvas and composite.
+                    IMagickImage<byte> mergedImage = images[images.Count - 1];
+                    this._logger.LogDebug($"[{MethodBase.GetCurrentMethod()?.Name}] {images.Count} where found for merge, start 'imageMagic' merging");
+                    try
                     {
-                        for (var i = images.Count - 1; i >= 0; i--)
+                        mergedImage.BackgroundColor = MagickColor.FromRgba(0, 0, 0, 0);
+                        if (!mergedImage.HasAlpha)
                         {
-                            imageCollection.Add(images[i]);
+                            mergedImage.Alpha(AlphaOption.Set);
                         }
-
-                        this._logger.LogDebug($"[{MethodBase.GetCurrentMethod()?.Name}] {imageCollection.Count} where found for merge, start 'imageMagic' merging");
-                        // Flatten returns an image independent of the collection, so it outlives the
-                        // collection's disposal without an extra full-image copy.
-                        IMagickImage<byte> mergedImage = imageCollection.Flatten(MagickColor.FromRgba(0, 0, 0, 0))!;
-                        try
+                        for (var i = images.Count - 2; i >= 0; i--)
                         {
-                            ImageFormatter.RemoveImageDateAttributes(mergedImage);
-                            mergedImage.ColorSpace = ColorSpace.sRGB;
-                            mergedImage.ColorType = mergedImage.HasAlpha ? ColorType.TrueColorAlpha : ColorType.TrueColor;
+                            mergedImage.Composite(images[i], CompositeOperator.Over);
+                            images[i].Dispose();
                         }
-                        catch
-                        {
-                            mergedImage.Dispose();
-                            throw;
-                        }
-                        image = mergedImage;
-                        this._logger.LogDebug($"[{MethodBase.GetCurrentMethod()?.Name}] 'imageMagic' merging finished");
+                        ImageFormatter.RemoveImageDateAttributes(mergedImage);
+                        mergedImage.ColorSpace = ColorSpace.sRGB;
+                        mergedImage.ColorType = mergedImage.HasAlpha ? ColorType.TrueColorAlpha : ColorType.TrueColor;
                     }
+                    catch
+                    {
+                        images.ForEach(image => image.Dispose());
+                        throw;
+                    }
+                    image = mergedImage;
+                    this._logger.LogDebug($"[{MethodBase.GetCurrentMethod()?.Name}] 'imageMagic' merging finished");
                     break;
             }
 

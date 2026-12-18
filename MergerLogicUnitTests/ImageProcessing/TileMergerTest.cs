@@ -359,6 +359,55 @@ namespace MergerLogicUnitTests.ImageProcessing
             CollectionAssert.AreEqual(png.GetImageBytes(), jpeg.GetImageBytes());
         }
 
+        public static IEnumerable<object[]> GetFlattenComparisonParameters()
+        {
+            byte[] red = TransparentPngWithSquare(MagickColors.Red, 0);
+            byte[] blue = TransparentPngWithSquare(MagickColors.Blue, 100);
+            byte[] green = TransparentPngWithSquare(new MagickColor(0, 255, 0, 128), 50);
+            byte[] opaque = File.ReadAllBytes("3.jpeg");
+
+            foreach (var format in new[] { TileFormat.Png, TileFormat.Jpeg })
+            {
+                yield return new object[] { "two transparent", new[] { red, blue }, format };
+                yield return new object[] { "transparent over opaque", new[] { opaque, blue }, format };
+                yield return new object[] { "three transparent", new[] { red, blue, green }, format };
+                yield return new object[] { "two transparent over opaque", new[] { opaque, red, green }, format };
+            }
+        }
+
+        [TestMethod]
+        [TestCategory("MergeTiles")]
+        [DynamicData(nameof(GetFlattenComparisonParameters), DynamicDataSourceType.Method)]
+        public void MergeTiles_MatchesFlatteningTheLayers(string layers, byte[][] bottomFirstLayers, TileFormat format)
+        {
+            var coord = new Coord(15, 0, 0);
+            var tileBuilders = bottomFirstLayers.Select<byte[], CorrespondingTileBuilder>(bytes => () => new Tile(coord, bytes)).ToList();
+
+            var result = this._testTileMerger.MergeTiles(tileBuilders, coord, new TileFormatStrategy(format), false);
+
+            using var collection = new MagickImageCollection();
+            foreach (var bytes in bottomFirstLayers)
+            {
+                collection.Add(new MagickImage(bytes) { ColorSpace = ColorSpace.sRGB });
+            }
+            using var flattened = collection.Flatten(MagickColor.FromRgba(0, 0, 0, 0));
+            ImageFormatter.RemoveImageDateAttributes(flattened);
+            flattened.ColorSpace = ColorSpace.sRGB;
+            flattened.ColorType = flattened.HasAlpha ? ColorType.TrueColorAlpha : ColorType.TrueColor;
+            var expected = new Tile(coord, flattened);
+            expected.ConvertToFormat(format);
+
+            Assert.AreEqual(format, result!.Format);
+            // PNG output carries its encode time, so compare pixels rather than bytes.
+            CollectionAssert.AreEqual(Pixels(expected), Pixels(result));
+        }
+
+        private static byte[] Pixels(Tile tile)
+        {
+            using var image = new MagickImage(tile.GetImageBytes());
+            return image.GetPixels().ToByteArray(PixelMapping.RGBA)!;
+        }
+
         private static byte[] TransparentPngWithSquare(MagickColor color, int offset)
         {
             using var image = new MagickImage(MagickColors.Transparent, 256, 256) { Format = MagickFormat.Png };

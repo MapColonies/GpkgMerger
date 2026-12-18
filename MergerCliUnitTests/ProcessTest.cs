@@ -22,18 +22,20 @@ namespace MergerCliUnitTests
         private FakeLayer _base = null!;
         private Mock<ITileMerger> _tileMergerMock = null!;
         private Func<Coord, Tile?> _merge = null!;
+        private bool _readsTarget;
 
         [TestInitialize]
         public void BeforeEach()
         {
             this._base = new FakeLayer("base");
             this._merge = coord => new Tile(coord, _png);
+            this._readsTarget = true;
             this._tileMergerMock = new Mock<ITileMerger>(MockBehavior.Strict);
             this._tileMergerMock
                 .Setup(m => m.MergeTiles(It.IsAny<List<CorrespondingTileBuilder>>(), It.IsAny<Coord>(), It.IsAny<TileFormatStrategy>(), It.IsAny<bool>()))
                 .Returns((List<CorrespondingTileBuilder> builders, Coord coord, TileFormatStrategy _, bool _) =>
                 {
-                    builders[0]();
+                    if (this._readsTarget) builders[0]();
                     return this._merge(coord);
                 });
         }
@@ -119,6 +121,88 @@ namespace MergerCliUnitTests
             CollectionAssert.Contains(status.GetBatches("source")!.Keys.ToList(), "1");
         }
 
+        [TestMethod]
+        public void Start_TilesThatDoNotReadTheTargetMergeWhileThePreviousBatchIsWritten()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._readsTarget = false;
+            using var release = new ManualResetEventSlim();
+            bool overlapped = false;
+            this._base.BeforeWrite = () =>
+            {
+                if (this._base.Written.Count == 0) overlapped = release.Wait(TimeSpan.FromSeconds(10));
+            };
+            this._merge = coord =>
+            {
+                if (coord.Z == 1) release.Set();
+                return new Tile(coord, _png);
+            };
+
+            Start(source, numOfThreads: 2);
+
+            Assert.IsTrue(overlapped, "the next batch did not merge while the first batch was written");
+            CollectionAssert.AreEqual(new[] { 0, 0, 1, 1 }, this._base.Written.Select(t => t.Z).ToArray());
+        }
+
+        [TestMethod]
+        public void Start_FailedWriteStopsLaterBatchesAndLeavesItsBatchIncomplete()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._base.BeforeWrite = () => throw new IOException("disk full");
+            var status = new BatchStatusManager(Array.Empty<string>(), TileFormat.Jpeg);
+
+            Assert.ThrowsException<AggregateException>(() => Start(source, numOfThreads: 2, status));
+
+            Assert.AreEqual(0, this._base.Written.Count);
+            CollectionAssert.Contains(status.GetBatches("source")!.Keys.ToList(), "2");
+        }
+
+        [TestMethod]
+        public void Start_FailedMergeReturnsOnlyAfterThePreviousBatchWriteFinished()
+        {
+            var source = new FakeLayer("source", Batch(0, 2), Batch(1, 2));
+            this._readsTarget = false;
+            this._base.BeforeWrite = () => Thread.Sleep(300);
+            this._merge = coord => coord.Z == 1 ? throw new InvalidOperationException("broken tile") : new Tile(coord, _png);
+
+            Assert.ThrowsException<AggregateException>(() => Start(source, numOfThreads: 2));
+
+            Assert.AreEqual(2, this._base.Written.Count);
+        }
+
+        [TestMethod]
+        public void Start_ReadsTheNextBatchWhileTheCurrentOneMerges()
+        {
+            var source = new FakeLayer("source", Batch(0, 1), Batch(1, 1));
+            bool readAhead = false;
+            this._merge = coord =>
+            {
+                if (coord.Z == 0) readAhead = SpinWait.SpinUntil(() => source.ReadCount >= 2, TimeSpan.FromSeconds(10));
+                return new Tile(coord, _png);
+            };
+
+            Start(source, numOfThreads: 1);
+
+            Assert.IsTrue(readAhead, "the next batch was not read while the first one merged");
+            Assert.AreEqual(2, this._base.Written.Count);
+        }
+
+        [TestMethod]
+        public void Start_ResumeReadsTheNextBatchOnlyAfterThePreviousBatchWasWritten()
+        {
+            var source = new FakeLayer("source", Batch(0, 1), Batch(1, 1)) { Target = this._base };
+            var status = new BatchStatusManager(Array.Empty<string>(), TileFormat.Jpeg);
+            status.InitializeLayer("source");
+            status.SetCurrentBatch("source", "0");
+            status.AssignBatch("source", "2");
+            status.AssignBatch("source", "1");
+
+            Start(source, numOfThreads: 1, status);
+
+            CollectionAssert.AreEqual(new[] { 0, 1 }, source.WritesBeforeEachRead.Take(2).ToArray());
+            Assert.AreEqual(2, this._base.Written.Count);
+        }
+
         private void Start(FakeLayer source, int numOfThreads, BatchStatusManager? status = null)
         {
             var config = new Mock<IConfigurationManager>();
@@ -143,6 +227,7 @@ namespace MergerCliUnitTests
             private readonly Queue<List<Tile>> _batches;
             private readonly long _tileCount;
             private readonly object _lock = new object();
+            private int _writes;
 
             public FakeLayer(string path, params List<Tile>[] batches)
             {
@@ -153,6 +238,11 @@ namespace MergerCliUnitTests
 
             public List<LogEntry> Log { get; } = new List<LogEntry>();
             public List<Tile> Written { get; } = new List<Tile>();
+            public Action? BeforeWrite { get; set; }
+            public List<int> WritesBeforeEachRead { get; } = new List<int>();
+            public int ReadCount { get { lock (this._lock) return this.WritesBeforeEachRead.Count; } }
+            public FakeLayer? Target { get; set; }
+            public int Writes => Volatile.Read(ref this._writes);
             public DataType Type => DataType.GPKG;
             public string Path { get; }
             public bool IsNew { get; set; }
@@ -167,6 +257,7 @@ namespace MergerCliUnitTests
             {
                 lock (this._lock)
                 {
+                    this.WritesBeforeEachRead.Add(this.Target?.Writes ?? 0);
                     batchIdentifier = this._batches.Count.ToString();
                     nextBatchIdentifier = null;
                     return this._batches.Count > 0 ? this._batches.Dequeue() : new List<Tile>();
@@ -175,10 +266,12 @@ namespace MergerCliUnitTests
 
             public void UpdateTiles(IEnumerable<Tile> tiles)
             {
+                this.BeforeWrite?.Invoke();
                 lock (this._lock)
                 {
                     this.Written.AddRange(tiles);
                     this.Log.Add(new LogEntry("write", -1));
+                    Interlocked.Increment(ref this._writes);
                 }
             }
 
