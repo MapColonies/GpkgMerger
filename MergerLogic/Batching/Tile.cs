@@ -46,9 +46,17 @@ namespace MergerLogic.Batching
             this.X = x;
             this.Y = y;
             this.Format = ImageFormatter.GetTileFormat(data) ?? throw new ValidationException($"Cannot create tile {this}, data is in invalid format");
-            var info = new MagickImageInfo(data);
-            this.Width = info.Width;
-            this.Height = info.Height;
+            if (ImageFormatter.TryGetSize(data, this.Format, out int width, out int height))
+            {
+                this.Width = width;
+                this.Height = height;
+            }
+            else
+            {
+                var info = new MagickImageInfo(data);
+                this.Width = info.Width;
+                this.Height = info.Height;
+            }
             this._data = data;
 
             ImageUtils.ValidateTileSize(this.Width, this.Height);

@@ -1,4 +1,5 @@
 ﻿using ImageMagick;
+using System.Buffers.Binary;
 using System.Runtime.Serialization;
 
 namespace MergerLogic.ImageProcessing
@@ -99,6 +100,48 @@ namespace MergerLogic.ImageProcessing
             }
 
             return null;
+        }
+
+        public static bool TryGetSize(byte[] tile, TileFormat format, out int width, out int height)
+        {
+            width = height = 0;
+            if (format == TileFormat.Png)
+            {
+                if (tile.Length < 24 || tile[12] != 'I' || tile[13] != 'H' || tile[14] != 'D' || tile[15] != 'R')
+                {
+                    return false;
+                }
+                width = BinaryPrimitives.ReadInt32BigEndian(tile.AsSpan(16));
+                height = BinaryPrimitives.ReadInt32BigEndian(tile.AsSpan(20));
+                return width > 0 && height > 0;
+            }
+
+            int i = 2;
+            while (i + 9 < tile.Length && tile[i] == 0xFF)
+            {
+                byte marker = tile[i + 1];
+                bool isStartOfFrame = marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC;
+                if (isStartOfFrame)
+                {
+                    height = BinaryPrimitives.ReadUInt16BigEndian(tile.AsSpan(i + 5));
+                    width = BinaryPrimitives.ReadUInt16BigEndian(tile.AsSpan(i + 7));
+                    // A zero height means it is set later in a DNL segment, which only a decoder finds.
+                    return width > 0 && height > 0;
+                }
+                if (marker == 0xFF)
+                {
+                    i++;
+                }
+                else if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD9))
+                {
+                    i += 2;
+                }
+                else
+                {
+                    i += 2 + BinaryPrimitives.ReadUInt16BigEndian(tile.AsSpan(i + 2));
+                }
+            }
+            return false;
         }
 
         public static TileFormat? GetTileFormat(IMagickImage<byte> image) {
